@@ -15,7 +15,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 streamlit run app.py
 
----
+
 
 ### 3. Push to GitHub
 First, create an empty repo named **`rag-eval-project`** at [github.com/new](https://github.com/new) (don't check README or `.gitignore`). Then run these in your terminal:
