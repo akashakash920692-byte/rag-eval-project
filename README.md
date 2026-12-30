@@ -14,7 +14,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 streamlit run app.py
-
+'''
 
 
 ### 3. Push to GitHub
