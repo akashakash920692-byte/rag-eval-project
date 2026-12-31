@@ -18,10 +18,11 @@ index = VectorStoreIndex.from_vector_store(
 )
 
 # 4. Ask a test question and print the top matching chunks
-retriever = index.as_retriever(similarity_top_k=3)
+retriever = index.as_retriever(similarity_top_k=2)
 question = "What are variables in Python?"
 results = retriever.retrieve(question)
 
 for i, node in enumerate(results, 1):
-    print(f"\n--- Result {i} (score: {node.score:.4f}) ---")
-    print(node.get_text()[:400])
+    score = f"{node.score:.4f}" if node.score is not None else "N/A"
+    print(f"\n--- Result {i} (score: {score}) ---")
+    print(node.node.get_text()[:400])
