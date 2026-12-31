@@ -8,20 +8,25 @@ from llama_index.core import (
 )
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.llms.ollama import Ollama
+from llama_index.llms.gemini import Gemini
 from llama_index.vector_stores.chroma import ChromaVectorStore
 import streamlit as st
 
-st.set_page_config(page_title="RAG Doc Q&A", page_icon="📄")
-st.title("📄 Document Q&A (Local RAG)")
+st.set_page_config(page_title="Document Q/A", page_icon="📄")
+st.title("📄 Document Q/A")
 
-# Configure models once
+
 @st.cache_resource
 def init_models():
+    api_key = st.secrets.get("GOOGLE_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        st.error("Missing GOOGLE_API_KEY in Streamlit secrets.")
+        st.stop()
+
     Settings.embed_model = HuggingFaceEmbedding(
         model_name="BAAI/bge-small-en-v1.5"
     )
-    Settings.llm = Ollama(model="llama3.2", request_timeout=300.0)
+    Settings.llm = Gemini(model="models/gemini-2.5-flash", api_key=api_key)
 
 
 @st.cache_resource
@@ -31,7 +36,7 @@ def load_query_engine():
     collection = db.get_or_create_collection("rag_docs")
     vector_store = ChromaVectorStore(chroma_collection=collection)
     index = VectorStoreIndex.from_vector_store(vector_store=vector_store)
-    return index.as_query_engine(similarity_top_k=3)
+    return index.as_query_engine(similarity_top_k=2, streaming=True)
 
 
 def ingest_pdf(uploaded_file):
@@ -81,8 +86,7 @@ if prompt := st.chat_input("Ask a question about your PDF..."):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
-            response = str(query_engine.query(prompt))
-        st.markdown(response)
+        streaming_response = query_engine.query(prompt)
+        response = st.write_stream(streaming_response.response_gen)
 
     st.session_state.messages.append({"role": "assistant", "content": response})
