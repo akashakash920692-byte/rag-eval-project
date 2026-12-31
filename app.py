@@ -8,25 +8,25 @@ from llama_index.core import (
 )
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.llms.gemini import Gemini
+from llama_index.llms.ollama import Ollama
 from llama_index.vector_stores.chroma import ChromaVectorStore
 import streamlit as st
 
-st.set_page_config(page_title="Document Q/A", page_icon="📄")
-st.title("📄 Document Q/A")
+st.set_page_config(page_title="RAG Doc Q&A", page_icon="📄")
+st.title("📄 Document Q&A (Local RAG)")
 
 
+# Configure models once
 @st.cache_resource
 def init_models():
-    api_key = st.secrets.get("GOOGLE_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        st.error("Missing GOOGLE_API_KEY in Streamlit secrets.")
-        st.stop()
-
     Settings.embed_model = HuggingFaceEmbedding(
         model_name="BAAI/bge-small-en-v1.5"
     )
-    Settings.llm = Gemini(model="models/gemini-2.5-flash", api_key=api_key)
+    Settings.llm = Ollama(
+        model="llama3.2",
+        request_timeout=300.0,
+        additional_kwargs={"num_predict": 200},
+    )
 
 
 @st.cache_resource
