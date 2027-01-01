@@ -8,6 +8,7 @@ from llama_index.core import (
     StorageContext,
     VectorStoreIndex,
 )
+from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.ollama import Ollama
@@ -21,8 +22,13 @@ CHROMA_PATH = "./chroma_db"
 DATA_PATH = "./data"
 COLLECTION_NAME = "rag_docs"
 
+SYSTEM_PROMPT = (
+    "You are a concise, grounded document assistant. Answer questions strictly "
+    "using the retrieved context from the user's PDFs. If the answer is not in "
+    "the context, say clearly that you could not find it in the uploaded documents."
+)
 
-# Configure models once
+
 @st.cache_resource
 def init_models():
     Settings.embed_model = HuggingFaceEmbedding(
@@ -36,13 +42,19 @@ def init_models():
 
 
 @st.cache_resource
-def load_query_engine():
+def load_chat_engine():
     init_models()
     db = chromadb.PersistentClient(path=CHROMA_PATH)
     collection = db.get_or_create_collection(COLLECTION_NAME)
     vector_store = ChromaVectorStore(chroma_collection=collection)
     index = VectorStoreIndex.from_vector_store(vector_store=vector_store)
-    return index.as_query_engine(similarity_top_k=2, streaming=True)
+    memory = ChatMemoryBuffer.from_defaults(token_limit=2048)
+    return index.as_chat_engine(
+        chat_mode="condense_plus_context",
+        memory=memory,
+        similarity_top_k=2,
+        system_prompt=SYSTEM_PROMPT,
+    )
 
 
 def get_indexed_pdfs():
@@ -63,6 +75,18 @@ def get_indexed_pdfs():
         return []
 
 
+def delete_pdf(filename):
+    db = chromadb.PersistentClient(path=CHROMA_PATH)
+    collection = db.get_or_create_collection(COLLECTION_NAME)
+    collection.delete(where={"file_name": filename})
+
+    local_file = os.path.join(DATA_PATH, filename)
+    if os.path.exists(local_file):
+        os.remove(local_file)
+
+    load_chat_engine.clear()
+
+
 def ingest_pdf(uploaded_file):
     init_models()
     os.makedirs(DATA_PATH, exist_ok=True)
@@ -80,16 +104,27 @@ def ingest_pdf(uploaded_file):
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
     VectorStoreIndex(nodes, storage_context=storage_context)
-    load_query_engine.clear()
+    load_chat_engine.clear()
     return len(nodes)
 
 
 def clear_database():
-    load_query_engine.clear()
+    load_chat_engine.clear()
     if os.path.exists(CHROMA_PATH):
         shutil.rmtree(CHROMA_PATH)
     if os.path.exists(DATA_PATH):
         shutil.rmtree(DATA_PATH)
+
+
+def format_chat_markdown(messages):
+    lines = ["# Document Q&A Session", ""]
+    for msg in messages:
+        role = "User" if msg["role"] == "user" else "Assistant"
+        lines.append(f"**{role}:** {msg['content']}")
+        if "elapsed" in msg:
+            lines.append(f"*Response time: {msg['elapsed']:.2f}s*")
+        lines.append("")
+    return "\n".join(lines)
 
 
 # --- Sidebar: PDF Upload & Manager ---
@@ -111,7 +146,13 @@ with st.sidebar:
     st.subheader("Indexed PDFs")
     if indexed_files:
         for fname in indexed_files:
-            st.markdown(f"- `{fname}`")
+            c_name, c_del = st.columns([4, 1])
+            with c_name:
+                st.markdown(f"`{fname}`")
+            with c_del:
+                if st.button("✕", key=f"del_{fname}", help=f"Remove {fname}"):
+                    delete_pdf(fname)
+                    st.rerun()
     else:
         st.caption("No PDFs indexed yet.")
 
@@ -120,6 +161,7 @@ with st.sidebar:
     with col1:
         if st.button("Clear Chat", use_container_width=True):
             st.session_state.messages = []
+            load_chat_engine().reset()
             st.rerun()
     with col2:
         if st.button("Clear DB", use_container_width=True):
@@ -128,8 +170,17 @@ with st.sidebar:
             st.success("Database cleared.")
             st.rerun()
 
+    if st.session_state.get("messages"):
+        st.download_button(
+            label="Export Chat (.md)",
+            data=format_chat_markdown(st.session_state.messages),
+            file_name="rag_chat_export.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+
 # --- Main Chat ---
-query_engine = load_query_engine()
+chat_engine = load_chat_engine()
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -140,7 +191,6 @@ for message in st.session_state.messages:
         if "elapsed" in message:
             st.caption(f"⏱ {message['elapsed']:.2f}s")
 
-# Starter question buttons when chat is empty
 selected_prompt = None
 if not st.session_state.messages:
     st.caption("Quick start:")
@@ -165,7 +215,7 @@ if prompt:
 
     with st.chat_message("assistant"):
         start_time = time.perf_counter()
-        streaming_response = query_engine.query(prompt)
+        streaming_response = chat_engine.stream_chat(prompt)
         response = st.write_stream(streaming_response.response_gen)
         elapsed = time.perf_counter() - start_time
         st.caption(f"⏱ {elapsed:.2f}s")
