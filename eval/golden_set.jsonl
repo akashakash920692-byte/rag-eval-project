@@ -1,0 +1,6 @@
+{"query": "How do you create and access elements in a Python list?", "expected_keyword": "list"}
+{"query": "How do dictionaries store key-value pairs in Python?", "expected_keyword": "dictionary"}
+{"query": "How do you define a function with parameters?", "expected_keyword": "def"}
+{"query": "How do you handle errors using try and except?", "expected_keyword": "except"}
+{"query": "How do you create a class and initialize attributes?", "expected_keyword": "__init__"}
+{"query": "How do you read from a file in Python?", "expected_keyword": "open"}

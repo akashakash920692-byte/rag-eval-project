@@ -1,4 +1,5 @@
 import os
+import pickle
 import shutil
 import time
 import chromadb
@@ -15,8 +16,10 @@ from llama_index.llms.ollama import Ollama
 from llama_index.vector_stores.chroma import ChromaVectorStore
 import streamlit as st
 
+from retrieve import NODES_PATH, retrieve
+
 st.set_page_config(page_title="RAG Doc Q&A", page_icon="📄")
-st.title("📄 Document Q&A (Local RAG)")
+st.title("📄 Document Q&A (Hybrid RAG)")
 
 CHROMA_PATH = "./chroma_db"
 DATA_PATH = "./data"
@@ -24,8 +27,9 @@ COLLECTION_NAME = "rag_docs"
 
 SYSTEM_PROMPT = (
     "You are a concise, grounded document assistant. Answer questions strictly "
-    "using the retrieved context from the user's PDFs. If the answer is not in "
-    "the context, say clearly that you could not find it in the uploaded documents."
+    "using the retrieved context from the user's PDFs. Cite file names and page "
+    "numbers when available. If the answer is not in the context, say clearly "
+    "that you could not find it in the uploaded documents."
 )
 
 
@@ -39,22 +43,22 @@ def init_models():
         request_timeout=300.0,
         additional_kwargs={"num_predict": 200},
     )
+    return Settings.llm
 
 
-@st.cache_resource
-def load_chat_engine():
-    init_models()
-    db = chromadb.PersistentClient(path=CHROMA_PATH)
-    collection = db.get_or_create_collection(COLLECTION_NAME)
-    vector_store = ChromaVectorStore(chroma_collection=collection)
-    index = VectorStoreIndex.from_vector_store(vector_store=vector_store)
-    memory = ChatMemoryBuffer.from_defaults(token_limit=2048)
-    return index.as_chat_engine(
-        chat_mode="condense_plus_context",
-        memory=memory,
-        similarity_top_k=2,
-        system_prompt=SYSTEM_PROMPT,
-    )
+def load_nodes_cache():
+    if not os.path.exists(NODES_PATH):
+        return []
+    try:
+        with open(NODES_PATH, "rb") as f:
+            return pickle.load(f)
+    except Exception:
+        return []
+
+
+def save_nodes_cache(nodes):
+    with open(NODES_PATH, "wb") as f:
+        pickle.dump(nodes, f)
 
 
 def get_indexed_pdfs():
@@ -84,7 +88,12 @@ def delete_pdf(filename):
     if os.path.exists(local_file):
         os.remove(local_file)
 
-    load_chat_engine.clear()
+    remaining_nodes = [
+        n
+        for n in load_nodes_cache()
+        if (n.metadata or {}).get("file_name") != filename
+    ]
+    save_nodes_cache(remaining_nodes)
 
 
 def ingest_pdf(uploaded_file):
@@ -98,22 +107,30 @@ def ingest_pdf(uploaded_file):
     splitter = SentenceSplitter(chunk_size=512, chunk_overlap=50)
     nodes = splitter.get_nodes_from_documents(documents)
 
+    existing_nodes = load_nodes_cache()
+    start_idx = len(existing_nodes)
+    for i, node in enumerate(nodes):
+        node.metadata["chunk_id"] = f"chunk_{start_idx + i}"
+        node.metadata["file_name"] = node.metadata.get("file_name", uploaded_file.name)
+        node.metadata["page_label"] = node.metadata.get("page_label", "")
+
     db = chromadb.PersistentClient(path=CHROMA_PATH)
     collection = db.get_or_create_collection(COLLECTION_NAME)
     vector_store = ChromaVectorStore(chroma_collection=collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
     VectorStoreIndex(nodes, storage_context=storage_context)
-    load_chat_engine.clear()
+    save_nodes_cache(existing_nodes + nodes)
     return len(nodes)
 
 
 def clear_database():
-    load_chat_engine.clear()
     if os.path.exists(CHROMA_PATH):
         shutil.rmtree(CHROMA_PATH)
     if os.path.exists(DATA_PATH):
         shutil.rmtree(DATA_PATH)
+    if os.path.exists(NODES_PATH):
+        os.remove(NODES_PATH)
 
 
 def format_chat_markdown(messages):
@@ -127,8 +144,44 @@ def format_chat_markdown(messages):
     return "\n".join(lines)
 
 
-# --- Sidebar: PDF Upload & Manager ---
+def build_grounded_prompt(question, results, memory):
+    history_lines = []
+    for msg in memory.get_all()[-6:]:
+        role = "User" if msg.role.value == "user" else "Assistant"
+        history_lines.append(f"{role}: {msg.content}")
+    history_text = "\n".join(history_lines) if history_lines else "None"
+
+    context_blocks = []
+    for i, r in enumerate(results, start=1):
+        meta = r.node.metadata or {}
+        fname = meta.get("file_name", "unknown")
+        page = meta.get("page_label", "?")
+        context_blocks.append(
+            f"[Source {i} | {fname} | Page {page}]\n{r.node.get_content()}"
+        )
+    context_text = "\n\n---\n\n".join(context_blocks) if context_blocks else "No chunks retrieved."
+
+    return (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"Recent Conversation:\n{history_text}\n\n"
+        f"Retrieved Context:\n{context_text}\n\n"
+        f"Question: {question}\n"
+        "Answer:"
+    )
+
+
+# --- Sidebar: Retrieval Settings, PDF Upload & Manager ---
 with st.sidebar:
+    st.header("Retrieval Settings")
+    retrieval_mode = st.selectbox(
+        "Mode",
+        options=["hybrid_rerank", "hybrid", "bm25", "dense"],
+        index=0,
+        help="Compare dense vectors, BM25 keyword search, RRF hybrid, and cross-encoder reranking.",
+    )
+    top_k = st.slider("Top-K Chunks", min_value=2, max_value=8, value=4)
+
+    st.divider()
     st.header("Upload PDF")
     uploaded_file = st.file_uploader("Choose a PDF file", type=["pdf"])
     indexed_files = get_indexed_pdfs()
@@ -161,12 +214,13 @@ with st.sidebar:
     with col1:
         if st.button("Clear Chat", use_container_width=True):
             st.session_state.messages = []
-            load_chat_engine().reset()
+            st.session_state.memory = ChatMemoryBuffer.from_defaults(token_limit=2048)
             st.rerun()
     with col2:
         if st.button("Clear DB", use_container_width=True):
             clear_database()
             st.session_state.messages = []
+            st.session_state.memory = ChatMemoryBuffer.from_defaults(token_limit=2048)
             st.success("Database cleared.")
             st.rerun()
 
@@ -180,7 +234,10 @@ with st.sidebar:
         )
 
 # --- Main Chat ---
-chat_engine = load_chat_engine()
+llm = init_models()
+
+if "memory" not in st.session_state:
+    st.session_state.memory = ChatMemoryBuffer.from_defaults(token_limit=2048)
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -188,6 +245,8 @@ if "messages" not in st.session_state:
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+        if message.get("mode"):
+            st.caption(f"Mode: `{message['mode']}`")
         if "elapsed" in message:
             st.caption(f"⏱ {message['elapsed']:.2f}s")
 
@@ -215,11 +274,36 @@ if prompt:
 
     with st.chat_message("assistant"):
         start_time = time.perf_counter()
-        streaming_response = chat_engine.stream_chat(prompt)
-        response = st.write_stream(streaming_response.response_gen)
-        elapsed = time.perf_counter() - start_time
-        st.caption(f"⏱ {elapsed:.2f}s")
+        results = retrieve(prompt, mode=retrieval_mode, top_n=top_k)
+        grounded_prompt = build_grounded_prompt(prompt, results, st.session_state.memory)
 
+        stream = llm.stream_complete(grounded_prompt)
+        response = st.write_stream(chunk.delta for chunk in stream)
+        elapsed = time.perf_counter() - start_time
+
+        st.caption(f"Mode: `{retrieval_mode}` · ⏱ {elapsed:.2f}s")
+
+        if results:
+            with st.expander(f"Retrieved Sources ({len(results)})"):
+                for i, r in enumerate(results, start=1):
+                    meta = r.node.metadata or {}
+                    st.markdown(
+                        f"**{i}.** `{meta.get('file_name', 'unknown')}` "
+                        f"(Page {meta.get('page_label', '?')})"
+                    )
+                    st.caption(r.node.get_content()[:350] + "...")
+
+    from llama_index.core.llms import ChatMessage, MessageRole
+
+    st.session_state.memory.put(ChatMessage(role=MessageRole.USER, content=prompt))
+    st.session_state.memory.put(
+        ChatMessage(role=MessageRole.ASSISTANT, content=str(response))
+    )
     st.session_state.messages.append(
-        {"role": "assistant", "content": response, "elapsed": elapsed}
+        {
+            "role": "assistant",
+            "content": str(response),
+            "mode": retrieval_mode,
+            "elapsed": elapsed,
+        }
     )
